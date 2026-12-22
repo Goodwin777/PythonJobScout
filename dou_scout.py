@@ -16,6 +16,7 @@ from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 import feedparser
 import httpx
 import yaml
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 DATABASE = "jobs.db"
@@ -40,6 +41,8 @@ class Job:
     description: str
     published: str
     score: int = 0
+    source: str = "DOU"
+    experience_months: int | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +63,7 @@ class FilterSettings:
     score_weights: dict[str, int]
     minimum_score: int
     dou_experience_level: str
+    minimum_experience_years: int | None
 
 
 def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
@@ -93,6 +97,10 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
     allowed_experience_levels = {"", "0-1", "1-3", "3-5", "5plus"}
     if not isinstance(experience_level, str) or experience_level not in allowed_experience_levels:
         raise ValueError("filters.experience.dou_level must be empty, 0-1, 1-3, 3-5, or 5plus")
+    default_minimum_years = {"": None, "0-1": 0, "1-3": 1, "3-5": 3, "5plus": 5}
+    minimum_years = experience.get("minimum_years", default_minimum_years[experience_level])
+    if minimum_years is not None and (not isinstance(minimum_years, int) or minimum_years < 0):
+        raise ValueError("filters.experience.minimum_years must be a non-negative integer")
 
     return FilterSettings(
         seniority=values("roles", "seniority"),
@@ -111,6 +119,7 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
         score_weights={str(term).casefold(): weight for term, weight in weights.items()},
         minimum_score=int(scoring.get("minimum", 0)),
         dou_experience_level=experience_level,
+        minimum_experience_years=minimum_years,
     )
 
 
@@ -130,12 +139,15 @@ def plain_text(markup: str) -> str:
     return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
 
 
-def parse_feed(content: bytes) -> list[Job]:
+def parse_feed(content: bytes, source: str = "DOU") -> list[Job]:
     parsed = feedparser.parse(content)
     jobs = []
     for entry in parsed.entries:
         raw_title = str(entry.get("title", "")).strip()
-        match = re.search(r"\s+(?:в|у)\s+(.+?)(?:,\s*(.*))?$", raw_title, re.I)
+        if source.casefold() == "dou":
+            match = re.search(r"\s+(?:в|у)\s+(.+?)(?:,\s*(.*))?$", raw_title, re.I)
+        else:
+            match = None
         if match:
             title = raw_title[: match.start()].strip()
             company = match.group(1).strip()
@@ -153,6 +165,7 @@ def parse_feed(content: bytes) -> list[Job]:
                 url=url,
                 description=plain_text(str(entry.get("description", ""))),
                 published=str(entry.get("published", "")),
+                source=source,
             )
         )
     return jobs
@@ -162,6 +175,9 @@ def score_job(job: Job, filters: FilterSettings | None = None) -> int | None:
     filters = filters or load_filters()
     title = job.title
     text = f"{job.title} {job.description} {job.location}"
+    if job.source.casefold() == "djinni" and filters.minimum_experience_years is not None:
+        if job.experience_months is None or job.experience_months < filters.minimum_experience_years * 12:
+            return None
     if contains_any(title, filters.excluded_titles) or contains_any(text, filters.excluded_text):
         return None
     if not contains_any(title, filters.seniority):
@@ -190,14 +206,82 @@ def is_direct_job_url(url: str) -> bool:
         parsed = httpx.URL(url)
     except (httpx.InvalidURL, ValueError):
         return False
-    return bool(
-        parsed.scheme == "https"
-        and parsed.host == "jobs.dou.ua"
-        and re.fullmatch(r"/companies/[^/]+/vacancies/\d+/?", parsed.path)
-    )
+    if parsed.scheme != "https":
+        return False
+    if parsed.host == "jobs.dou.ua":
+        return bool(re.fullmatch(r"/companies/[^/]+/vacancies/\d+/?", parsed.path))
+    if parsed.host in {"djinni.co", "www.djinni.co"}:
+        return bool(re.fullmatch(r"/jobs/\d+-[^/]+/?", parsed.path))
+    return False
 
 
-def is_live_job(url: str, client: httpx.Client, filters: FilterSettings | None = None) -> bool:
+def enrich_djinni_job(job: Job, page_html: str) -> None:
+    soup = BeautifulSoup(page_html, "html.parser")
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            payload = json.loads(script.string or script.get_text())
+        except (json.JSONDecodeError, TypeError):
+            continue
+        records = payload if isinstance(payload, list) else [payload]
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if isinstance(record.get("@graph"), list):
+                records.extend(item for item in record["@graph"] if isinstance(item, dict))
+                continue
+            types = record.get("@type", [])
+            if isinstance(types, str):
+                types = [types]
+            if "JobPosting" not in types:
+                continue
+
+            job.title = str(record.get("title") or job.title).strip()
+            organization = record.get("hiringOrganization", {})
+            if isinstance(organization, dict) and organization.get("name"):
+                job.company = str(organization["name"]).strip()
+            description = record.get("description")
+            if description:
+                job.description = plain_text(str(description))
+            locations = record.get("jobLocation", [])
+            if isinstance(locations, dict):
+                locations = [locations]
+            location_parts = []
+            for location in locations if isinstance(locations, list) else []:
+                address = location.get("address", {}) if isinstance(location, dict) else {}
+                if not isinstance(address, dict):
+                    continue
+                for key in ("addressCountry", "addressLocality", "addressRegion"):
+                    value = address.get(key)
+                    if isinstance(value, list):
+                        location_parts.extend(str(item) for item in value)
+                    elif value:
+                        location_parts.append(str(value))
+            if location_parts:
+                job.location = ", ".join(dict.fromkeys(location_parts))
+            if str(record.get("jobLocationType", "")).upper() == "TELECOMMUTE":
+                job.description = f"{job.description} Remote"
+            requirements = record.get("experienceRequirements", {})
+            if isinstance(requirements, dict):
+                months = requirements.get("monthsOfExperience")
+                if isinstance(months, (int, float)):
+                    job.experience_months = int(months)
+            return
+
+    page_title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    company_match = re.search(r"\s+(?:в|у|at)\s+(.+?)\s+[–—-]\s+Djinni$", page_title, re.I)
+    if company_match:
+        job.company = company_match.group(1).strip()
+    locations = [item.get_text(" ", strip=True) for item in soup.select(".location-text")]
+    if locations:
+        job.location = ", ".join(dict.fromkeys(locations))
+
+
+def is_live_job(
+    url: str,
+    client: httpx.Client,
+    filters: FilterSettings | None = None,
+    job: Job | None = None,
+) -> bool:
     if not is_direct_job_url(url):
         return False
     try:
@@ -208,7 +292,11 @@ def is_live_job(url: str, client: httpx.Client, filters: FilterSettings | None =
         return False
     body = re.sub(r"\s+", " ", response.text).casefold()
     filters = filters or load_filters()
-    return not contains_any(body, filters.closed_phrases)
+    if contains_any(body, filters.closed_phrases):
+        return False
+    if job and job.source.casefold() == "djinni":
+        enrich_djinni_job(job, response.text)
+    return True
 
 
 class JobStore:
@@ -262,6 +350,19 @@ def get_feed_url(env_file: str | Path = ".env") -> str:
     return url
 
 
+def get_djinni_feed_url(env_file: str | Path = ".env") -> str | None:
+    load_dotenv(dotenv_path=env_file, override=True)
+    url = os.getenv("DJINNI_FEED_URL", "").strip()
+    if not url:
+        return None
+    parsed = httpx.URL(url)
+    if parsed.scheme != "https" or parsed.host not in {"djinni.co", "www.djinni.co"}:
+        raise ValueError("DJINNI_FEED_URL must be an HTTPS URL on djinni.co")
+    if not parsed.path.startswith("/jobs/rss/"):
+        raise ValueError("DJINNI_FEED_URL must point to a Djinni jobs RSS feed")
+    return url
+
+
 def with_experience_filter(feed_url: str, level: str) -> str:
     parts = urlsplit(feed_url)
     query = [
@@ -279,67 +380,102 @@ def search(
     database: str,
     filters: FilterSettings | None = None,
     include_seen: bool = False,
-    record_results: bool = True,
+    record_results: bool = False,
+    source: str = "DOU",
 ) -> list[Job]:
     filters = filters or load_filters()
-    feed_url = with_experience_filter(feed_url, filters.dou_experience_level)
+    if source.casefold() == "dou":
+        feed_url = with_experience_filter(feed_url, filters.dou_experience_level)
     headers = {"User-Agent": "DOU-QA-Job-Scout/1.0"}
     with httpx.Client(headers=headers, follow_redirects=True, timeout=30) as client:
         response = client.get(feed_url)
         response.raise_for_status()
-        candidates = parse_feed(response.content)
-        store = JobStore(database)
+        candidates = parse_feed(response.content, source=source)
+        store = JobStore(database) if record_results else None
         try:
             results = []
             for job in candidates:
-                score = score_job(job, filters)
-                if score is None or not is_live_job(job.url, client, filters):
-                    continue
+                if source.casefold() == "djinni":
+                    if not is_live_job(job.url, client, filters, job):
+                        continue
+                    score = score_job(job, filters)
+                    if score is None:
+                        continue
+                else:
+                    score = score_job(job, filters)
+                    if score is None or not is_live_job(job.url, client, filters):
+                        continue
                 job.score = score
-                is_new = store.record(job) if record_results else True
+                is_new = store.record(job) if store else True
                 if is_new or include_seen:
                     results.append(job)
             return sorted(results, key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
         finally:
-            store.close()
+            if store:
+                store.close()
 
 
-def print_results(jobs: list[Job], json_output: bool, companies_only: bool) -> None:
+def print_results(
+    jobs: list[Job],
+    json_output: bool,
+    companies_only: bool,
+    sources: list[str] | None = None,
+) -> None:
     if companies_only:
-        companies = sorted({job.company for job in jobs}, key=str.casefold)
+        source_names = sources or sorted({job.source for job in jobs}, key=str.casefold)
+        companies = {
+            source: sorted({job.company for job in jobs if job.source == source}, key=str.casefold)
+            for source in source_names
+        }
         if json_output:
             print(json.dumps(companies, ensure_ascii=False, indent=2))
         else:
-            print("\n".join(companies) if companies else "No matching companies found.")
+            if not any(companies.values()):
+                print("No matching companies found.")
+                return
+            for source, names in companies.items():
+                print(f"{source}:")
+                for name in names:
+                    print(f"  {name}")
         return
     if json_output:
         print(json.dumps([asdict(job) for job in jobs], ensure_ascii=False, indent=2))
         return
     if not jobs:
-        print("No new live DOU vacancies matched the filters.")
+        print("No matching live vacancies found.")
         return
     for job in jobs:
-        print(f"[{job.score}] {job.title} | {job.company} | {job.location}\n{job.url}\n")
+        print(f"Источник: {job.source} | [{job.score}] {job.title} | {job.company} | {job.location}\n{job.url}\n")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Search DOU Jobs for senior QA automation roles")
+    parser = argparse.ArgumentParser(description="Search DOU and Djinni for senior QA automation roles")
     parser.add_argument("--db", default=DATABASE, help="SQLite database path")
     parser.add_argument("--filters", default=str(DEFAULT_FILTERS), help="YAML file with editable search filters")
     parser.add_argument("--json", action="store_true", help="Print JSON")
     parser.add_argument("--companies-only", action="store_true", help="List distinct matching companies")
+    parser.add_argument("--store", action="store_true", help="Record jobs in SQLite and show only new matches")
     args = parser.parse_args()
     try:
-        feed_url = get_feed_url()
         filters = load_filters(args.filters)
-        jobs = search(
-            feed_url,
-            args.db,
-            filters=filters,
-            include_seen=args.companies_only,
-            record_results=not args.companies_only,
-        )
-        print_results(jobs, args.json, args.companies_only)
+        sources = [("DOU", get_feed_url())]
+        djinni_url = get_djinni_feed_url()
+        if djinni_url:
+            sources.append(("Djinni", djinni_url))
+        jobs = []
+        for source, feed_url in sources:
+            jobs.extend(
+                search(
+                    feed_url,
+                    args.db,
+                    filters=filters,
+                    include_seen=args.companies_only,
+                    record_results=args.store and not args.companies_only,
+                    source=source,
+                )
+            )
+        jobs.sort(key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
+        print_results(jobs, args.json, args.companies_only, [name for name, _ in sources])
     except (OSError, ValueError, httpx.HTTPError) as error:
         print(f"dou-scout: {error}", file=sys.stderr)
         raise SystemExit(1) from error

@@ -1,10 +1,10 @@
 # QA Job Scout
 
-The DOU QA vacancy search works. The command-line agent reads the public DOU QA/remote RSS feed, filters senior/lead QA automation and SDET roles requiring Playwright or Cypress plus TypeScript or Python, rejects hybrid/junior/intern/trainee roles, verifies direct vacancy pages, and records live jobs in SQLite.
+The command-line agent searches DOU Jobs and Djinni for senior/lead QA automation and SDET roles requiring Playwright or Cypress plus TypeScript or Python. It rejects hybrid/junior/intern/trainee roles and checks live vacancy pages. SQLite recording is optional.
 
 ## Feed URL
 
-The DOU RSS URL is read only from `DOU_FEED_URL` in `.env`. Edit that value to change the listing; the URL is not set by a command-line option or hard-coded in the worker.
+The DOU and Djinni RSS URLs are read from `DOU_FEED_URL` and `DJINNI_FEED_URL` in `.env`. Edit either value to change its listing. Djinni company, location, and experience metadata are read from the vacancy page's structured data.
 
 ## Editable filters
 
@@ -19,4 +19,4 @@ pip install -r requirements.txt
 python dou_scout.py
 ```
 
-Print JSON with `python dou_scout.py --json`. Print distinct companies from all current matching live jobs with `python dou_scout.py --companies-only`. The default SQLite database is `jobs.db`. Tests: `python -m pytest`.
+By default, the search does not create or write to SQLite and prints all current matches. Add `--store` to save seen vacancies in `jobs.db` and show only new matches on later runs. Print JSON with `python dou_scout.py --json`. Print matching companies grouped under DOU and Djinni with `python dou_scout.py --companies-only`. Tests: `python -m pytest`.

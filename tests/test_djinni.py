@@ -1,0 +1,86 @@
+import json
+
+import httpx
+
+from dou_scout import Job, is_live_job, parse_feed, print_results, score_job
+
+
+def test_djinni_rss_parses_direct_job_and_marks_source():
+    xml = """<rss version="2.0"><channel><item>
+      <title>Senior QA Automation Engineer (Python)</title>
+      <link>https://djinni.co/jobs/123-senior-qa-automation-engineer/</link>
+      <description>Playwright, Python, remote.</description>
+      <pubDate>Tue, 22 Dec 2026 10:00:00 +0200</pubDate>
+    </item></channel></rss>""".encode("utf-8")
+
+    jobs = parse_feed(xml, source="Djinni")
+
+    assert len(jobs) == 1
+    assert jobs[0].source == "Djinni"
+    assert jobs[0].url == "https://djinni.co/jobs/123-senior-qa-automation-engineer/"
+
+
+def test_djinni_job_page_enriches_company_location_and_experience():
+    url = "https://djinni.co/jobs/123-senior-qa-automation-engineer/"
+    job = Job(
+        title="Senior QA Automation Engineer",
+        company="Unknown",
+        location="",
+        url=url,
+        description="",
+        published="",
+        source="Djinni",
+    )
+    posting = {
+        "@context": "https://schema.org/",
+        "@type": "JobPosting",
+        "title": job.title,
+        "description": "Playwright and Python; remote role.",
+        "hiringOrganization": {"@type": "Organization", "name": "Example"},
+        "jobLocationType": "TELECOMMUTE",
+        "jobLocation": {"address": {"addressCountry": "Ukraine"}},
+        "experienceRequirements": {"monthsOfExperience": 60},
+    }
+    body = f'<script type="application/ld+json">{json.dumps(posting)}</script>'
+
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body))) as client:
+        assert is_live_job(url, client, job=job)
+
+    assert job.company == "Example"
+    assert job.location == "Ukraine"
+    assert job.experience_months == 60
+    assert score_job(job) is not None
+    job.experience_months = 48
+    assert score_job(job) is None
+
+
+def test_company_list_is_grouped_by_source(capsys):
+    jobs = [
+        Job("Senior QA Automation", "DouCo", "Remote", "https://a", "", "", source="DOU"),
+        Job("Senior QA Automation", "DjinniCo", "Remote", "https://b", "", "", source="Djinni"),
+    ]
+
+    print_results(jobs, json_output=False, companies_only=True, sources=["DOU", "Djinni"])
+
+    output = capsys.readouterr().out
+    assert "DOU:\n  DouCo" in output
+    assert "Djinni:\n  DjinniCo" in output
+
+
+def test_vacancy_output_identifies_source_in_text_and_json(capsys):
+    job = Job(
+        "Senior QA Automation",
+        "Example",
+        "Remote",
+        "https://djinni.co/jobs/123-senior-qa-automation/",
+        "Playwright and Python",
+        "",
+        source="Djinni",
+        score=4,
+    )
+
+    print_results([job], json_output=False, companies_only=False)
+    assert "Источник: Djinni" in capsys.readouterr().out
+
+    print_results([job], json_output=True, companies_only=False)
+    assert json.loads(capsys.readouterr().out)[0]["source"] == "Djinni"

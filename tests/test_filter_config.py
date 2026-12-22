@@ -59,7 +59,7 @@ def test_experience_filter_replaces_existing_dou_parameter():
 def test_companies_only_does_not_mark_jobs_seen(tmp_path, monkeypatch):
     monkeypatch.setattr("dou_scout.get_feed_url", lambda: "https://jobs.dou.ua/feed")
 
-    def fake_search(feed_url, database, filters=None, include_seen=False, record_results=True):
+    def fake_search(feed_url, database, filters=None, include_seen=False, record_results=True, source="DOU"):
         assert include_seen is True
         assert record_results is False
         return []
@@ -69,5 +69,20 @@ def test_companies_only_does_not_mark_jobs_seen(tmp_path, monkeypatch):
         "sys.argv",
         ["dou_scout.py", "--companies-only", "--db", str(tmp_path / "jobs.db")],
     )
+
+    main()
+
+
+def test_default_run_does_not_enable_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr("dou_scout.get_feed_url", lambda: "https://jobs.dou.ua/feed")
+    monkeypatch.setattr("dou_scout.get_djinni_feed_url", lambda: None)
+
+    def fake_search(feed_url, database, filters=None, include_seen=False, record_results=True, source="DOU"):
+        assert include_seen is False
+        assert record_results is False
+        return []
+
+    monkeypatch.setattr("dou_scout.search", fake_search)
+    monkeypatch.setattr("sys.argv", ["dou_scout.py", "--db", str(tmp_path / "jobs.db")])
 
     main()
