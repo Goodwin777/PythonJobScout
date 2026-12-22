@@ -445,14 +445,69 @@ def print_results(
         print("No matching live vacancies found.")
         return
     for job in jobs:
-        print(f"Источник: {job.source} | [{job.score}] {job.title} | {job.company} | {job.location}\n{job.url}\n")
+        url = terminal_link(job.url)
+        print(f"Источник: {job.source} | [{job.score}] {job.title} | {job.company} | {job.location}\n{url}\n")
+
+
+def terminal_link(url: str) -> str:
+    if not sys.stdout.isatty():
+        return url
+    return f"\033]8;;{url}\033\\{url}\033]8;;\033\\"
+
+
+def write_html_report(
+    jobs: list[Job],
+    path: str | Path,
+    companies_only: bool = False,
+    sources: list[str] | None = None,
+) -> None:
+    if companies_only:
+        source_names = sources or sorted({job.source for job in jobs}, key=str.casefold)
+        sections = []
+        for source in source_names:
+            names = sorted({job.company for job in jobs if job.source == source}, key=str.casefold)
+            items = "".join(f"<li>{html.escape(name)}</li>" for name in names)
+            sections.append(f"<section><h2>{html.escape(source)}</h2><ul>{items}</ul></section>")
+        body = "".join(sections) or "<p>No matching companies found.</p>"
+    else:
+        cards = []
+        for job in jobs:
+            href = html.escape(job.url, quote=True)
+            cards.append(
+                '<article class="job">'
+                f'<p class="meta">{html.escape(job.source)} · Score {job.score}</p>'
+                f'<h2><a href="{href}" target="_blank" rel="noopener noreferrer">{html.escape(job.title)}</a></h2>'
+                f'<p>{html.escape(job.company)} · {html.escape(job.location)}</p>'
+                "</article>"
+            )
+        body = "".join(cards) or "<p>No matching vacancies.</p>"
+
+    document = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>QA Job Scout</title><style>"
+        "body{font:16px system-ui,sans-serif;max-width:900px;margin:40px auto;padding:0 20px;color:#18212b}"
+        ".job{border-bottom:1px solid #d6dde5;padding:16px 0}.meta{color:#596979;font-size:14px}"
+        "a{color:#075ca8}h2{font-size:20px;margin:8px 0}li{margin:8px 0}"
+        "</style></head><body><h1>QA Job Scout</h1>"
+        f"{body}</body></html>"
+    )
+    Path(path).write_text(document, encoding="utf-8")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Search DOU and Djinni for senior QA automation roles")
     parser.add_argument("--db", default=DATABASE, help="SQLite database path")
     parser.add_argument("--filters", default=str(DEFAULT_FILTERS), help="YAML file with editable search filters")
-    parser.add_argument("--json", action="store_true", help="Print JSON")
+    output_mode = parser.add_mutually_exclusive_group()
+    output_mode.add_argument("--json", action="store_true", help="Print JSON")
+    output_mode.add_argument(
+        "--html",
+        nargs="?",
+        const="jobs.html",
+        metavar="FILE",
+        help="Write an HTML report with vacancy links that open in new tabs",
+    )
     parser.add_argument("--companies-only", action="store_true", help="List distinct matching companies")
     parser.add_argument("--store", action="store_true", help="Record jobs in SQLite and show only new matches")
     args = parser.parse_args()
@@ -475,7 +530,12 @@ def main() -> None:
                 )
             )
         jobs.sort(key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
-        print_results(jobs, args.json, args.companies_only, [name for name, _ in sources])
+        source_names = [name for name, _ in sources]
+        if args.html:
+            write_html_report(jobs, args.html, args.companies_only, source_names)
+            print(f"HTML report written: {args.html}")
+        else:
+            print_results(jobs, args.json, args.companies_only, source_names)
     except (OSError, ValueError, httpx.HTTPError) as error:
         print(f"dou-scout: {error}", file=sys.stderr)
         raise SystemExit(1) from error

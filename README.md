@@ -19,4 +19,4 @@ pip install -r requirements.txt
 python dou_scout.py
 ```
 
-By default, the search does not create or write to SQLite and prints all current matches. Add `--store` to save seen vacancies in `jobs.db` and show only new matches on later runs. Print JSON with `python dou_scout.py --json`. Print matching companies grouped under DOU and Djinni with `python dou_scout.py --companies-only`. Tests: `python -m pytest`.
+By default, the search does not create or write to SQLite and prints all current matches. Add `--store` to save seen vacancies in `jobs.db` and show only new matches on later runs. Print JSON with `python dou_scout.py --json`. Generate an HTML report with all vacancy titles clickable and opening in new tabs using `python dou_scout.py --html` (or `--html report.html`). Print matching companies grouped under DOU and Djinni with `python dou_scout.py --companies-only`. Tests: `python -m pytest`.

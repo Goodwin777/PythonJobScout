@@ -2,7 +2,7 @@ import json
 
 import httpx
 
-from dou_scout import Job, is_live_job, parse_feed, print_results, score_job
+from dou_scout import Job, is_live_job, parse_feed, print_results, score_job, write_html_report
 
 
 def test_djinni_rss_parses_direct_job_and_marks_source():
@@ -84,3 +84,18 @@ def test_vacancy_output_identifies_source_in_text_and_json(capsys):
 
     print_results([job], json_output=True, companies_only=False)
     assert json.loads(capsys.readouterr().out)[0]["source"] == "Djinni"
+
+
+def test_html_report_makes_every_vacancy_open_in_new_tab(tmp_path):
+    jobs = [
+        Job("DOU role", "DouCo", "Remote", "https://jobs.dou.ua/companies/dou/vacancies/1/", "", "", source="DOU"),
+        Job("Djinni role", "DjinniCo", "Remote", "https://djinni.co/jobs/123-djinni-role/", "", "", source="Djinni"),
+    ]
+    report = tmp_path / "jobs.html"
+
+    write_html_report(jobs, report)
+
+    content = report.read_text(encoding="utf-8")
+    assert content.count('target="_blank"') == 2
+    assert 'href="https://jobs.dou.ua/companies/dou/vacancies/1/"' in content
+    assert 'href="https://djinni.co/jobs/123-djinni-role/"' in content
