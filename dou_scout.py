@@ -14,37 +14,11 @@ from pathlib import Path
 
 import feedparser
 import httpx
+import yaml
 from dotenv import load_dotenv
 
 DATABASE = "jobs.db"
-
-_SENIORITY = re.compile(r"\b(senior|lead|staff|principal|sdet)\b", re.I)
-_QA_ROLE = re.compile(r"\b(qa|aqa|qc|sdet)\b", re.I)
-_AUTOMATION_ROLE = re.compile(r"\b(automation|aqa|sdet)\b", re.I)
-_TEST_TOOLS = re.compile(r"\b(playwright|cypress)\b", re.I)
-_LANGUAGES = re.compile(r"\b(typescript|python)\b", re.I)
-_JUNIOR = re.compile(r"\b(junior|intern|internship|trainee)\b|стажер|стажерка|стажування", re.I)
-_HYBRID = re.compile(r"\bhybrid\b|гібрид", re.I)
-_REMOTE = re.compile(r"\b(remote|remotely|work from home|віддалено|віддалена|віддалену)\b", re.I)
-_KYIV = re.compile(r"\b(kyiv|kiev|київ|киев)\b", re.I)
-_EXCLUDED = re.compile(r"\b(russia|crimea)\b|росія|крим|россия", re.I)
-_RESTRICTED = re.compile(
-    r"\b(eu|europe|european union|emea|poland|polish|uk|united kingdom|us|usa|united states)[ -]only\b",
-    re.I,
-)
-_WORLDWIDE = re.compile(
-    r"\b(remote (worldwide|anywhere)|work from anywhere|worldwide remote|no (location|residency|residence) restrictions?)\b",
-    re.I,
-)
-_CLOSED = (
-    "vacancy closed",
-    "no longer available",
-    "position has been filled",
-    "job is closed",
-    "архів",
-    "архив",
-    "вакансія закрита",
-)
+DEFAULT_FILTERS = Path(__file__).with_name("filters.yaml")
 
 
 class _TextExtractor(HTMLParser):
@@ -65,6 +39,79 @@ class Job:
     description: str
     published: str
     score: int = 0
+
+
+@dataclass(slots=True)
+class FilterSettings:
+    seniority: list[str]
+    qa_roles: list[str]
+    automation_roles: list[str]
+    excluded_titles: list[str]
+    excluded_text: list[str]
+    automation_tools: list[str]
+    languages: list[str]
+    excluded_locations: list[str]
+    restricted_only: list[str]
+    worldwide_remote: list[str]
+    remote_terms: list[str]
+    kyiv_terms: list[str]
+    closed_phrases: list[str]
+    score_weights: dict[str, int]
+    minimum_score: int
+
+
+def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
+    try:
+        with Path(path).open(encoding="utf-8") as file:
+            data = yaml.safe_load(file) or {}
+    except yaml.YAMLError as error:
+        raise ValueError(f"Invalid filters YAML in {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"Filters file must contain a YAML mapping: {path}")
+
+    def values(section: str, key: str) -> list[str]:
+        section_data = data.get(section, {})
+        if not isinstance(section_data, dict):
+            raise ValueError(f"filters.{section} must be a mapping")
+        items = section_data.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise ValueError(f"filters.{section}.{key} must be a list of strings")
+        return [item.strip() for item in items if item.strip()]
+
+    scoring = data.get("scoring", {})
+    if not isinstance(scoring, dict):
+        raise ValueError("filters.scoring must be a mapping")
+    weights = scoring.get("weights", {})
+    if not isinstance(weights, dict) or not all(isinstance(weight, int) for weight in weights.values()):
+        raise ValueError("filters.scoring.weights must map terms to integer weights")
+
+    return FilterSettings(
+        seniority=values("roles", "seniority"),
+        qa_roles=values("roles", "qa"),
+        automation_roles=values("roles", "automation"),
+        excluded_titles=values("exclude", "title"),
+        excluded_text=values("exclude", "text"),
+        automation_tools=values("skills", "automation_tools"),
+        languages=values("skills", "languages"),
+        excluded_locations=values("geo", "excluded_locations"),
+        restricted_only=values("geo", "restricted_only"),
+        worldwide_remote=values("geo", "worldwide_remote"),
+        remote_terms=values("geo", "remote_terms"),
+        kyiv_terms=values("geo", "kyiv"),
+        closed_phrases=values("liveness", "closed_phrases"),
+        score_weights={str(term).casefold(): weight for term, weight in weights.items()},
+        minimum_score=int(scoring.get("minimum", 0)),
+    )
+
+
+def contains_any(text: str, terms: list[str]) -> bool:
+    normalized_text = re.sub(r"[^\w]+", " ", text.casefold()).strip()
+    normalized_text = f" {normalized_text} "
+    for term in terms:
+        normalized_term = re.sub(r"[^\w]+", " ", term.casefold()).strip()
+        if normalized_term and f" {normalized_term} " in normalized_text:
+            return True
+    return False
 
 
 def plain_text(markup: str) -> str:
@@ -101,22 +148,31 @@ def parse_feed(content: bytes) -> list[Job]:
     return jobs
 
 
-def score_job(job: Job) -> int | None:
+def score_job(job: Job, filters: FilterSettings | None = None) -> int | None:
+    filters = filters or load_filters()
     title = job.title
     text = f"{job.title} {job.description} {job.location}"
-    if _JUNIOR.search(title) or _HYBRID.search(text):
+    if contains_any(title, filters.excluded_titles) or contains_any(text, filters.excluded_text):
         return None
-    if not _SENIORITY.search(title) or not _QA_ROLE.search(title) or not _AUTOMATION_ROLE.search(title):
+    if not contains_any(title, filters.seniority):
         return None
-    if not _TEST_TOOLS.search(text) or not _LANGUAGES.search(text):
+    if not contains_any(title, filters.qa_roles) or not contains_any(title, filters.automation_roles):
         return None
-    if _EXCLUDED.search(job.location):
+    if not contains_any(text, filters.automation_tools) or not contains_any(text, filters.languages):
         return None
-    if _RESTRICTED.search(text) and not (_REMOTE.search(text) and _WORLDWIDE.search(text)):
+    if contains_any(job.location, filters.excluded_locations):
         return None
-    if not _REMOTE.search(text) and not _KYIV.search(job.location):
+    remote = contains_any(text, filters.remote_terms)
+    if contains_any(text, filters.restricted_only) and not (
+        remote and contains_any(text, filters.worldwide_remote)
+    ):
         return None
-    return 3 + int(bool(re.search(r"\bplaywright\b", text, re.I))) + int(bool(re.search(r"\bcypress\b", text, re.I)))
+    if not remote and not contains_any(job.location, filters.kyiv_terms):
+        return None
+    score = sum(
+        weight for term, weight in filters.score_weights.items() if contains_any(text, [term])
+    )
+    return score if score >= filters.minimum_score else None
 
 
 def is_direct_job_url(url: str) -> bool:
@@ -131,7 +187,7 @@ def is_direct_job_url(url: str) -> bool:
     )
 
 
-def is_live_job(url: str, client: httpx.Client) -> bool:
+def is_live_job(url: str, client: httpx.Client, filters: FilterSettings | None = None) -> bool:
     if not is_direct_job_url(url):
         return False
     try:
@@ -141,7 +197,8 @@ def is_live_job(url: str, client: httpx.Client) -> bool:
     if response.status_code != 200 or response.is_redirect:
         return False
     body = re.sub(r"\s+", " ", response.text).casefold()
-    return not any(phrase in body for phrase in _CLOSED)
+    filters = filters or load_filters()
+    return not contains_any(body, filters.closed_phrases)
 
 
 class JobStore:
@@ -198,9 +255,11 @@ def get_feed_url(env_file: str | Path = ".env") -> str:
 def search(
     feed_url: str,
     database: str,
+    filters: FilterSettings | None = None,
     include_seen: bool = False,
     record_results: bool = True,
 ) -> list[Job]:
+    filters = filters or load_filters()
     headers = {"User-Agent": "DOU-QA-Job-Scout/1.0"}
     with httpx.Client(headers=headers, follow_redirects=True, timeout=30) as client:
         response = client.get(feed_url)
@@ -210,8 +269,8 @@ def search(
         try:
             results = []
             for job in candidates:
-                score = score_job(job)
-                if score is None or not is_live_job(job.url, client):
+                score = score_job(job, filters)
+                if score is None or not is_live_job(job.url, client, filters):
                     continue
                 job.score = score
                 is_new = store.record(job) if record_results else True
@@ -243,14 +302,17 @@ def print_results(jobs: list[Job], json_output: bool, companies_only: bool) -> N
 def main() -> None:
     parser = argparse.ArgumentParser(description="Search DOU Jobs for senior QA automation roles")
     parser.add_argument("--db", default=DATABASE, help="SQLite database path")
+    parser.add_argument("--filters", default=str(DEFAULT_FILTERS), help="YAML file with editable search filters")
     parser.add_argument("--json", action="store_true", help="Print JSON")
     parser.add_argument("--companies-only", action="store_true", help="List distinct matching companies")
     args = parser.parse_args()
     try:
         feed_url = get_feed_url()
+        filters = load_filters(args.filters)
         jobs = search(
             feed_url,
             args.db,
+            filters=filters,
             include_seen=args.companies_only,
             record_results=not args.companies_only,
         )

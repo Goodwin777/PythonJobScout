@@ -1,0 +1,95 @@
+roles:
+  seniority:
+    - senior
+    - lead
+    - staff
+    - principal
+    - sdet
+  qa:
+    - qa
+    - aqa
+    - qc
+    - sdet
+  automation:
+    - automation
+    - aqa
+    - sdet
+
+exclude:
+  title:
+    - junior
+    - intern
+    - internship
+    - trainee
+    - стажер
+    - стажерка
+    - стажування
+  text:
+    - hybrid
+    - гібрид
+
+skills:
+  automation_tools:
+    - playwright
+    - cypress
+  languages:
+    - typescript
+    - python
+
+geo:
+  excluded_locations:
+    - russia
+    - crimea
+    - россия
+    - росія
+    - крим
+  restricted_only:
+    - eu-only
+    - europe-only
+    - european union only
+    - emea-only
+    - poland-only
+    - polish-only
+    - uk-only
+    - united kingdom only
+    - us-only
+    - usa-only
+    - united states only
+  worldwide_remote:
+    - remote worldwide
+    - remote anywhere
+    - work from anywhere
+    - worldwide remote
+    - no location restrictions
+    - no residency restrictions
+    - no residence restrictions
+  remote_terms:
+    - remote
+    - remotely
+    - work from home
+    - віддалено
+    - віддалена
+    - віддалену
+  kyiv:
+    - kyiv
+    - kiev
+    - київ
+    - киев
+
+liveness:
+  closed_phrases:
+    - vacancy closed
+    - no longer available
+    - position has been filled
+    - job is closed
+    - архів
+    - архив
+    - вакансія закрита
+
+scoring:
+  minimum: 4
+  weights:
+    playwright: 2
+    cypress: 2
+    typescript: 2
+    python: 2

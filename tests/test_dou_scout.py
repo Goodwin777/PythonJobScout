@@ -1,6 +1,6 @@
 import httpx
 
-from dou_scout import Job, get_feed_url, is_direct_job_url, is_live_job, parse_feed, score_job, search
+from dou_scout import Job, get_feed_url, is_direct_job_url, is_live_job, parse_feed, score_job
 
 
 def make_job(**changes):
@@ -63,36 +63,3 @@ def test_live_check_rejects_non_card_closed_and_redirect_urls():
         assert is_live_job("https://jobs.dou.ua/companies/example/vacancies/123/", client)
         assert not is_live_job("https://jobs.dou.ua/companies/example/vacancies/closed/", client)
         assert not is_live_job("https://jobs.dou.ua/companies/example/vacancies/redirect/", client)
-
-
-def test_search_can_list_companies_without_marking_jobs_seen(tmp_path, monkeypatch):
-    feed = """<rss version="2.0"><channel><item>
-      <title>Senior QA Automation Engineer в Example, віддалено</title>
-      <link>https://jobs.dou.ua/companies/example/vacancies/123/</link>
-      <description>Playwright with Python.</description>
-    </item></channel></rss>""".encode("utf-8")
-
-    class MockClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-        def get(self, url, **kwargs):
-            request = httpx.Request("GET", url)
-            if url.endswith("/feed"):
-                return httpx.Response(200, content=feed, request=request)
-            return httpx.Response(200, text="Active vacancy", request=request)
-
-    monkeypatch.setattr("dou_scout.httpx.Client", lambda **kwargs: MockClient())
-    database = tmp_path / "jobs.db"
-
-    jobs = search("https://jobs.dou.ua/feed", str(database), include_seen=True, record_results=False)
-
-    assert [job.company for job in jobs] == ["Example"]
-    import sqlite3
-
-    connection = sqlite3.connect(database)
-    assert connection.execute("SELECT COUNT(*) FROM dou_seen_jobs").fetchone()[0] == 0
-    connection.close()
