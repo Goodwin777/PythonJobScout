@@ -1,4 +1,4 @@
-from dou_scout import Job, load_filters, main, score_job
+from dou_scout import Job, load_filters, main, score_job, with_experience_filter
 
 
 def test_custom_yaml_changes_matching_terms(tmp_path):
@@ -22,6 +22,8 @@ geo:
   kyiv: []
 liveness:
   closed_phrases: []
+experience:
+  dou_level: 1-3
 scoring:
   minimum: 2
   weights: {cypress: 1, typescript: 1}
@@ -29,6 +31,7 @@ scoring:
         encoding="utf-8",
     )
     filters = load_filters(config)
+    assert filters.dou_experience_level == "1-3"
     job = Job(
         title="Principal SDET",
         company="Example",
@@ -42,6 +45,15 @@ scoring:
 
     job.title = "Senior QA Automation Engineer"
     assert score_job(job, filters) is None
+
+
+def test_experience_filter_replaces_existing_dou_parameter():
+    feed_url = "https://jobs.dou.ua/vacancies/feeds/?remote&category=QA&exp=1-3"
+
+    assert with_experience_filter(feed_url, "5plus") == (
+        "https://jobs.dou.ua/vacancies/feeds/?remote&category=QA&exp=5plus"
+    )
+    assert with_experience_filter(feed_url, "") == "https://jobs.dou.ua/vacancies/feeds/?remote&category=QA"
 
 
 def test_companies_only_does_not_mark_jobs_seen(tmp_path, monkeypatch):

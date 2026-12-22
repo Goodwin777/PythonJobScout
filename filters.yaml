@@ -86,6 +86,9 @@ liveness:
     - архив
     - вакансія закрита
 
+experience:
+  dou_level: 5plus
+
 scoring:
   minimum: 4
   weights:

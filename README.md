@@ -8,7 +8,7 @@ The DOU RSS URL is read only from `DOU_FEED_URL` in `.env`. Edit that value to c
 
 ## Editable filters
 
-Edit `filters.yaml` to change role terms, required automation tools and languages, exclusions, location rules, closed-job phrases, score weights, and the minimum score. To use another filter file, pass `--filters path/to/filters.yaml`.
+Edit `filters.yaml` to change role terms, required automation tools and languages, exclusions, location rules, closed-job phrases, score weights, minimum score, and DOU experience level. `experience.dou_level` accepts `5plus` (default), `3-5`, `1-3`, `0-1`, or an empty string to disable the facet. To use another filter file, pass `--filters path/to/filters.yaml`.
 
 ## Install and run
 

@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 import feedparser
 import httpx
@@ -58,6 +59,7 @@ class FilterSettings:
     closed_phrases: list[str]
     score_weights: dict[str, int]
     minimum_score: int
+    dou_experience_level: str
 
 
 def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
@@ -84,6 +86,13 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
     weights = scoring.get("weights", {})
     if not isinstance(weights, dict) or not all(isinstance(weight, int) for weight in weights.values()):
         raise ValueError("filters.scoring.weights must map terms to integer weights")
+    experience = data.get("experience", {})
+    if not isinstance(experience, dict):
+        raise ValueError("filters.experience must be a mapping")
+    experience_level = experience.get("dou_level", "5plus")
+    allowed_experience_levels = {"", "0-1", "1-3", "3-5", "5plus"}
+    if not isinstance(experience_level, str) or experience_level not in allowed_experience_levels:
+        raise ValueError("filters.experience.dou_level must be empty, 0-1, 1-3, 3-5, or 5plus")
 
     return FilterSettings(
         seniority=values("roles", "seniority"),
@@ -101,6 +110,7 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
         closed_phrases=values("liveness", "closed_phrases"),
         score_weights={str(term).casefold(): weight for term, weight in weights.items()},
         minimum_score=int(scoring.get("minimum", 0)),
+        dou_experience_level=experience_level,
     )
 
 
@@ -252,6 +262,18 @@ def get_feed_url(env_file: str | Path = ".env") -> str:
     return url
 
 
+def with_experience_filter(feed_url: str, level: str) -> str:
+    parts = urlsplit(feed_url)
+    query = [
+        item
+        for item in parts.query.split("&")
+        if item and unquote_plus(item.partition("=")[0]).casefold() != "exp"
+    ]
+    if level:
+        query.append(f"exp={quote(level, safe='')}")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(query), parts.fragment))
+
+
 def search(
     feed_url: str,
     database: str,
@@ -260,6 +282,7 @@ def search(
     record_results: bool = True,
 ) -> list[Job]:
     filters = filters or load_filters()
+    feed_url = with_experience_filter(feed_url, filters.dou_experience_level)
     headers = {"User-Agent": "DOU-QA-Job-Scout/1.0"}
     with httpx.Client(headers=headers, follow_redirects=True, timeout=30) as client:
         response = client.get(feed_url)
