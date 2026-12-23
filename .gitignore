@@ -6,3 +6,7 @@ __pycache__/
 jobs.db
 jobs.db-shm
 jobs.db-wal
+.idea/
+build/
+dist/
+*.spec

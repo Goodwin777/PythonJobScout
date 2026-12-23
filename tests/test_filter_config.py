@@ -1,4 +1,4 @@
-from dou_scout import Job, load_filters, main, score_job, with_experience_filter
+from dou_scout import Job, application_directory, load_filters, main, score_job, with_experience_filter
 
 
 def test_custom_yaml_changes_matching_terms(tmp_path):
@@ -71,6 +71,16 @@ def test_companies_only_does_not_mark_jobs_seen(tmp_path, monkeypatch):
     )
 
     main()
+
+
+def test_frozen_application_uses_executable_directory(tmp_path, monkeypatch):
+    import sys
+
+    executable = tmp_path / "bundle" / "QAJobScout"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(executable))
+
+    assert application_directory() == executable.parent
 
 
 def test_default_run_does_not_enable_storage(tmp_path, monkeypatch):

@@ -20,8 +20,17 @@ import yaml
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
-DATABASE = "jobs.db"
-DEFAULT_FILTERS = Path(__file__).with_name("filters.yaml")
+def application_directory() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+APP_DIR = application_directory()
+DATABASE = APP_DIR / "jobs.db"
+DEFAULT_FILTERS = APP_DIR / "filters.yaml"
+DEFAULT_ENV_FILE = APP_DIR / ".env"
+DEFAULT_REPORT = APP_DIR / "jobs.html"
 
 
 class _TextExtractor(HTMLParser):
@@ -376,7 +385,7 @@ class JobStore:
         self.connection.close()
 
 
-def get_feed_url(env_file: str | Path = ".env") -> str:
+def get_feed_url(env_file: str | Path = DEFAULT_ENV_FILE) -> str:
     load_dotenv(dotenv_path=env_file, override=True)
     url = os.getenv("DOU_FEED_URL", "").strip()
     if not url:
@@ -386,7 +395,7 @@ def get_feed_url(env_file: str | Path = ".env") -> str:
     return url
 
 
-def get_djinni_feed_url(env_file: str | Path = ".env") -> str | None:
+def get_djinni_feed_url(env_file: str | Path = DEFAULT_ENV_FILE) -> str | None:
     load_dotenv(dotenv_path=env_file, override=True)
     url = os.getenv("DJINNI_FEED_URL", "").strip()
     if not url:
@@ -399,7 +408,7 @@ def get_djinni_feed_url(env_file: str | Path = ".env") -> str | None:
     return url
 
 
-def get_linkedin_jobs_url(env_file: str | Path = ".env") -> str | None:
+def get_linkedin_jobs_url(env_file: str | Path = DEFAULT_ENV_FILE) -> str | None:
     load_dotenv(dotenv_path=env_file, override=True)
     url = os.getenv("LINKEDIN_JOBS_URL", "").strip()
     if not url:
@@ -412,7 +421,7 @@ def get_linkedin_jobs_url(env_file: str | Path = ".env") -> str | None:
     return url
 
 
-def get_linkedin_api_urls(env_file: str | Path = ".env") -> tuple[str, str] | None:
+def get_linkedin_api_urls(env_file: str | Path = DEFAULT_ENV_FILE) -> tuple[str, str] | None:
     load_dotenv(dotenv_path=env_file, override=True)
     search_url = os.getenv("LINKEDIN_SEARCH_API", "").strip()
     detail_url = os.getenv("LINKEDIN_DETAIL_API", "").strip()
@@ -741,14 +750,14 @@ def write_html_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Search DOU and Djinni for senior QA automation roles")
-    parser.add_argument("--db", default=DATABASE, help="SQLite database path")
+    parser.add_argument("--db", default=str(DATABASE), help="SQLite database path")
     parser.add_argument("--filters", default=str(DEFAULT_FILTERS), help="YAML file with editable search filters")
     output_mode = parser.add_mutually_exclusive_group()
     output_mode.add_argument("--json", action="store_true", help="Print JSON")
     output_mode.add_argument(
         "--html",
         nargs="?",
-        const="jobs.html",
+        const=str(DEFAULT_REPORT),
         metavar="FILE",
         help="Write an HTML report with vacancy links that open in new tabs",
     )
@@ -791,8 +800,11 @@ def main() -> None:
         jobs.sort(key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
         source_names = [name for name, _ in sources]
         if args.html:
-            write_html_report(jobs, args.html, args.companies_only, source_names, linkedin_url)
-            print(f"HTML report written: {args.html}")
+            report_path = Path(args.html)
+            if not report_path.is_absolute():
+                report_path = APP_DIR / report_path
+            write_html_report(jobs, report_path, args.companies_only, source_names, linkedin_url)
+            print(f"HTML report written: {report_path}")
         else:
             print_results(jobs, args.json, args.companies_only, source_names, linkedin_url)
     except (OSError, ValueError, httpx.HTTPError) as error:

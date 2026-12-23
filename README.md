@@ -22,3 +22,13 @@ python dou_scout.py
 By default, the search does not create or write to SQLite and prints all current matches. URLs are clickable in terminals that support OSC 8 hyperlinks. Add `--store` to save seen vacancies in `jobs.db` and show only new matches on later runs.
 
 Use `python dou_scout.py --json` for JSON output with the source on each result. Generate `jobs.html` with links that open in new tabs using `python dou_scout.py --html`; choose another report path with `python dou_scout.py --html report.html`. To list distinct matching companies grouped by source, run `python dou_scout.py --companies-only`. Tests: `python -m pytest`.
+
+## Standalone macOS build
+
+With the project virtual environment active, run:
+
+```sh
+sh build_macos.sh
+```
+
+The standalone folder is `dist/QAJobScout/`; launch it with `./dist/QAJobScout/QAJobScout`. The build script copies `.env` and `filters.yaml` beside the executable so they remain editable. The SQLite database and default HTML report are also created beside the executable. Build on each target operating system separately; this script builds for the current macOS architecture.
