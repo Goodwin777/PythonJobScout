@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -64,6 +65,12 @@ class FilterSettings:
     minimum_score: int
     dou_experience_level: str
     minimum_experience_years: int | None
+    linkedin_keywords: str
+    linkedin_location: str
+    linkedin_remote: bool
+    linkedin_last_seconds: int | None
+    linkedin_pages: int
+    linkedin_delay_seconds: float
 
 
 def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
@@ -101,6 +108,27 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
     minimum_years = experience.get("minimum_years", default_minimum_years[experience_level])
     if minimum_years is not None and (not isinstance(minimum_years, int) or minimum_years < 0):
         raise ValueError("filters.experience.minimum_years must be a non-negative integer")
+    linkedin = data.get("linkedin", {})
+    if not isinstance(linkedin, dict):
+        raise ValueError("filters.linkedin must be a mapping")
+    linkedin_keywords = linkedin.get("keywords", "")
+    linkedin_location = linkedin.get("location", "Ukraine")
+    linkedin_remote = linkedin.get("remote", True)
+    linkedin_last_seconds = linkedin.get("last_seconds", 604800)
+    linkedin_pages = linkedin.get("pages", 1)
+    linkedin_delay_seconds = linkedin.get("delay_seconds", 1.5)
+    if not isinstance(linkedin_keywords, str) or not isinstance(linkedin_location, str):
+        raise ValueError("filters.linkedin keywords/location must be strings")
+    if not isinstance(linkedin_remote, bool):
+        raise ValueError("filters.linkedin.remote must be boolean")
+    if linkedin_last_seconds is not None and (
+        not isinstance(linkedin_last_seconds, int) or linkedin_last_seconds < 0
+    ):
+        raise ValueError("filters.linkedin.last_seconds must be a non-negative integer or null")
+    if not isinstance(linkedin_pages, int) or not 1 <= linkedin_pages <= 10:
+        raise ValueError("filters.linkedin.pages must be between 1 and 10")
+    if not isinstance(linkedin_delay_seconds, (int, float)) or linkedin_delay_seconds < 1:
+        raise ValueError("filters.linkedin.delay_seconds must be at least one second")
 
     return FilterSettings(
         seniority=values("roles", "seniority"),
@@ -120,6 +148,12 @@ def load_filters(path: str | Path = DEFAULT_FILTERS) -> FilterSettings:
         minimum_score=int(scoring.get("minimum", 0)),
         dou_experience_level=experience_level,
         minimum_experience_years=minimum_years,
+        linkedin_keywords=linkedin_keywords.strip(),
+        linkedin_location=linkedin_location.strip(),
+        linkedin_remote=linkedin_remote,
+        linkedin_last_seconds=linkedin_last_seconds,
+        linkedin_pages=linkedin_pages,
+        linkedin_delay_seconds=float(linkedin_delay_seconds),
     )
 
 
@@ -175,7 +209,7 @@ def score_job(job: Job, filters: FilterSettings | None = None) -> int | None:
     filters = filters or load_filters()
     title = job.title
     text = f"{job.title} {job.description} {job.location}"
-    if job.source.casefold() == "djinni" and filters.minimum_experience_years is not None:
+    if job.source.casefold() in {"djinni", "linkedin"} and filters.minimum_experience_years is not None:
         if job.experience_months is None or job.experience_months < filters.minimum_experience_years * 12:
             return None
     if contains_any(title, filters.excluded_titles) or contains_any(text, filters.excluded_text):
@@ -212,6 +246,8 @@ def is_direct_job_url(url: str) -> bool:
         return bool(re.fullmatch(r"/companies/[^/]+/vacancies/\d+/?", parsed.path))
     if parsed.host in {"djinni.co", "www.djinni.co"}:
         return bool(re.fullmatch(r"/jobs/\d+-[^/]+/?", parsed.path))
+    if parsed.host in {"linkedin.com", "www.linkedin.com"}:
+        return bool(re.fullmatch(r"/jobs/view/\d+/?", parsed.path))
     return False
 
 
@@ -363,6 +399,40 @@ def get_djinni_feed_url(env_file: str | Path = ".env") -> str | None:
     return url
 
 
+def get_linkedin_jobs_url(env_file: str | Path = ".env") -> str | None:
+    load_dotenv(dotenv_path=env_file, override=True)
+    url = os.getenv("LINKEDIN_JOBS_URL", "").strip()
+    if not url:
+        return None
+    parsed = httpx.URL(url)
+    if parsed.scheme != "https" or not parsed.host or not parsed.host.endswith("linkedin.com"):
+        raise ValueError("LINKEDIN_JOBS_URL must be an HTTPS URL on linkedin.com")
+    if not parsed.path.startswith("/jobs"):
+        raise ValueError("LINKEDIN_JOBS_URL must point to LinkedIn Jobs")
+    return url
+
+
+def get_linkedin_api_urls(env_file: str | Path = ".env") -> tuple[str, str] | None:
+    load_dotenv(dotenv_path=env_file, override=True)
+    search_url = os.getenv("LINKEDIN_SEARCH_API", "").strip()
+    detail_url = os.getenv("LINKEDIN_DETAIL_API", "").strip()
+    if not search_url and not detail_url:
+        return None
+    if not search_url or not detail_url:
+        raise ValueError("Set both LINKEDIN_SEARCH_API and LINKEDIN_DETAIL_API in .env")
+    search = httpx.URL(search_url)
+    detail = httpx.URL(detail_url.replace("{job_id}", "0"))
+    if search.scheme != "https" or search.host not in {"linkedin.com", "www.linkedin.com"}:
+        raise ValueError("LINKEDIN_SEARCH_API must be an HTTPS LinkedIn URL")
+    if not search.path.endswith("/jobs-guest/jobs/api/seeMoreJobPostings/search"):
+        raise ValueError("LINKEDIN_SEARCH_API must use the public jobs-guest search endpoint")
+    if detail.scheme != "https" or detail.host not in {"linkedin.com", "www.linkedin.com"}:
+        raise ValueError("LINKEDIN_DETAIL_API must be an HTTPS LinkedIn URL")
+    if not detail.path.endswith("/jobs-guest/jobs/api/jobPosting/0"):
+        raise ValueError("LINKEDIN_DETAIL_API must use the public jobs-guest detail endpoint")
+    return search_url, detail_url
+
+
 def with_experience_filter(feed_url: str, level: str) -> str:
     parts = urlsplit(feed_url)
     query = [
@@ -373,6 +443,64 @@ def with_experience_filter(feed_url: str, level: str) -> str:
     if level:
         query.append(f"exp={quote(level, safe='')}")
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(query), parts.fragment))
+
+
+def extract_experience_months(description: str) -> int | None:
+    text = plain_text(description)
+    unit = r"(?:years?|yrs?|років|роки|року|рік|лет)"
+    context = re.compile(r"\bexperience\b|\bexp\b|\bqa\b|\btesting\b|quality assurance|досвід|тестув", re.I)
+    ranges = list(re.finditer(rf"(?<!\d)(\d+)\s*(?:-|–|—|to)\s*\d+\s*{unit}\b", text, re.I))
+    years = []
+    for match in ranges:
+        snippet = text[max(0, match.start() - 50):match.end() + 70]
+        if context.search(snippet):
+            years.append(int(match.group(1)))
+    for match in re.finditer(rf"(?<!\d)(\d+)\s*\+?\s*{unit}\b", text, re.I):
+        if any(start <= match.start() < end for start, end in (item.span() for item in ranges)):
+            continue
+        snippet = text[max(0, match.start() - 50):match.end() + 70]
+        if context.search(snippet):
+            years.append(int(match.group(1)))
+    return max(years) * 12 if years else None
+
+
+def parse_linkedin_search_page(page_html: str) -> list[Job]:
+    soup = BeautifulSoup(page_html, "html.parser")
+    jobs = []
+    seen_ids = set()
+    for card in soup.select("li"):
+        urn = card.select_one("[data-entity-urn]")
+        link = card.select_one("a.base-card__full-link")
+        title_element = card.select_one("h3.base-search-card__title")
+        company_element = card.select_one("h4.base-search-card__subtitle")
+        location_element = card.select_one("span.job-search-card__location")
+        time_element = card.select_one("time")
+        entity_urn = urn.get("data-entity-urn", "") if urn else ""
+        job_id_match = re.search(r"jobPosting:(\d+)", entity_urn)
+        href = str(link.get("href", "")) if link else ""
+        if not job_id_match:
+            job_id_match = re.search(r"/jobs/view/(\d+)", href)
+        if not job_id_match:
+            continue
+        job_id = job_id_match.group(1)
+        if job_id in seen_ids:
+            continue
+        seen_ids.add(job_id)
+        title = title_element.get_text(" ", strip=True) if title_element else ""
+        if not title:
+            continue
+        jobs.append(
+            Job(
+                title=title,
+                company=company_element.get_text(" ", strip=True) if company_element else "Unknown",
+                location=location_element.get_text(" ", strip=True) if location_element else "",
+                url=f"https://www.linkedin.com/jobs/view/{job_id}/",
+                description="",
+                published=time_element.get("datetime") if time_element else "",
+                source="LinkedIn",
+            )
+        )
+    return jobs
 
 
 def search(
@@ -415,11 +543,109 @@ def search(
                 store.close()
 
 
+def _linkedin_title_matches(title: str, filters: FilterSettings) -> bool:
+    return (
+        not contains_any(title, filters.excluded_titles)
+        and contains_any(title, filters.seniority)
+        and contains_any(title, filters.qa_roles)
+        and contains_any(title, filters.automation_roles)
+    )
+
+
+def search_linkedin_jobs(
+    search_url: str,
+    detail_url: str,
+    database: str,
+    filters: FilterSettings,
+    include_seen: bool = False,
+    record_results: bool = False,
+) -> list[Job]:
+    if not filters.linkedin_keywords.strip():
+        return []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    store = JobStore(database) if record_results else None
+    jobs = []
+    seen_ids: set[str] = set()
+    rate_limited = False
+    try:
+        with httpx.Client(headers=headers, follow_redirects=False, timeout=15) as client:
+            for page in range(filters.linkedin_pages):
+                params = {
+                    "keywords": filters.linkedin_keywords,
+                    "location": filters.linkedin_location,
+                    "start": page * 25,
+                }
+                if filters.linkedin_remote:
+                    params["f_WT"] = "2"
+                if filters.linkedin_last_seconds:
+                    params["f_TPR"] = f"r{filters.linkedin_last_seconds}"
+                try:
+                    response = client.get(search_url, params=params)
+                except httpx.HTTPError:
+                    break
+                if response.status_code == 429:
+                    break
+                response.raise_for_status()
+                candidates = parse_linkedin_search_page(response.text)
+                if not candidates:
+                    break
+
+                for job in candidates:
+                    id_match = re.search(r"/jobs/view/(\d+)", job.url)
+                    if not id_match or id_match.group(1) in seen_ids:
+                        continue
+                    seen_ids.add(id_match.group(1))
+                    if not _linkedin_title_matches(job.title, filters):
+                        continue
+                    if filters.linkedin_delay_seconds:
+                        time.sleep(filters.linkedin_delay_seconds)
+                    try:
+                        detail_response = client.get(detail_url.format(job_id=id_match.group(1)))
+                    except httpx.HTTPError:
+                        continue
+                    if detail_response.status_code == 429:
+                        rate_limited = True
+                        break
+                    if detail_response.status_code != 200:
+                        continue
+                    detail_soup = BeautifulSoup(detail_response.text, "html.parser")
+                    description = detail_soup.select_one("div.show-more-less-html__markup")
+                    job.description = (
+                        plain_text(description.get_text(" ", strip=True)) if description else ""
+                    )
+                    if filters.linkedin_remote:
+                        job.description = f"{job.description} Remote"
+                    if contains_any(detail_response.text, filters.closed_phrases):
+                        continue
+                    job.experience_months = extract_experience_months(job.description)
+                    score = score_job(job, filters)
+                    if score is None:
+                        continue
+                    job.score = score
+                    is_new = store.record(job) if store else True
+                    if is_new or include_seen:
+                        jobs.append(job)
+
+                if rate_limited:
+                    break
+                if page + 1 < filters.linkedin_pages and filters.linkedin_delay_seconds:
+                    time.sleep(filters.linkedin_delay_seconds)
+    finally:
+        if store:
+            store.close()
+    return sorted(jobs, key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
+
+
 def print_results(
     jobs: list[Job],
     json_output: bool,
     companies_only: bool,
     sources: list[str] | None = None,
+    linkedin_url: str | None = None,
 ) -> None:
     if companies_only:
         source_names = sources or sorted({job.source for job in jobs}, key=str.casefold)
@@ -432,21 +658,24 @@ def print_results(
         else:
             if not any(companies.values()):
                 print("No matching companies found.")
-                return
-            for source, names in companies.items():
-                print(f"{source}:")
-                for name in names:
-                    print(f"  {name}")
+            else:
+                for source, names in companies.items():
+                    print(f"{source}:")
+                    for name in names:
+                        print(f"  {name}")
+                print_manual_linkedin_link(linkedin_url)
         return
     if json_output:
         print(json.dumps([asdict(job) for job in jobs], ensure_ascii=False, indent=2))
         return
     if not jobs:
         print("No matching live vacancies found.")
+        print_manual_linkedin_link(linkedin_url)
         return
     for job in jobs:
         url = terminal_link(job.url)
         print(f"Источник: {job.source} | [{job.score}] {job.title} | {job.company} | {job.location}\n{url}\n")
+    print_manual_linkedin_link(linkedin_url)
 
 
 def terminal_link(url: str) -> str:
@@ -455,11 +684,17 @@ def terminal_link(url: str) -> str:
     return f"\033]8;;{url}\033\\{url}\033]8;;\033\\"
 
 
+def print_manual_linkedin_link(url: str | None) -> None:
+    if url:
+        print(f"LinkedIn Jobs (manual search): {terminal_link(url)}")
+
+
 def write_html_report(
     jobs: list[Job],
     path: str | Path,
     companies_only: bool = False,
     sources: list[str] | None = None,
+    linkedin_url: str | None = None,
 ) -> None:
     if companies_only:
         source_names = sources or sorted({job.source for job in jobs}, key=str.casefold)
@@ -482,6 +717,15 @@ def write_html_report(
             )
         body = "".join(cards) or "<p>No matching vacancies.</p>"
 
+    linkedin_section = ""
+    if linkedin_url:
+        href = html.escape(linkedin_url, quote=True)
+        linkedin_section = (
+            '<section class="manual-source"><h2>Manual search</h2>'
+            f'<a href="{href}" target="_blank" rel="noopener noreferrer">Open LinkedIn Jobs</a>'
+            "</section>"
+        )
+
     document = (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
@@ -490,7 +734,7 @@ def write_html_report(
         ".job{border-bottom:1px solid #d6dde5;padding:16px 0}.meta{color:#596979;font-size:14px}"
         "a{color:#075ca8}h2{font-size:20px;margin:8px 0}li{margin:8px 0}"
         "</style></head><body><h1>QA Job Scout</h1>"
-        f"{body}</body></html>"
+        f"{body}{linkedin_section}</body></html>"
     )
     Path(path).write_text(document, encoding="utf-8")
 
@@ -517,6 +761,8 @@ def main() -> None:
         djinni_url = get_djinni_feed_url()
         if djinni_url:
             sources.append(("Djinni", djinni_url))
+        linkedin_url = get_linkedin_jobs_url()
+        linkedin_api_urls = get_linkedin_api_urls()
         jobs = []
         for source, feed_url in sources:
             jobs.extend(
@@ -529,13 +775,26 @@ def main() -> None:
                     source=source,
                 )
             )
+        if linkedin_api_urls:
+            search_url, detail_url = linkedin_api_urls
+            jobs.extend(
+                search_linkedin_jobs(
+                    search_url,
+                    detail_url,
+                    args.db,
+                    filters,
+                    include_seen=args.companies_only,
+                    record_results=args.store and not args.companies_only,
+                )
+            )
+            sources.append(("LinkedIn", search_url))
         jobs.sort(key=lambda job: (-job.score, job.company.casefold(), job.title.casefold()))
         source_names = [name for name, _ in sources]
         if args.html:
-            write_html_report(jobs, args.html, args.companies_only, source_names)
+            write_html_report(jobs, args.html, args.companies_only, source_names, linkedin_url)
             print(f"HTML report written: {args.html}")
         else:
-            print_results(jobs, args.json, args.companies_only, source_names)
+            print_results(jobs, args.json, args.companies_only, source_names, linkedin_url)
     except (OSError, ValueError, httpx.HTTPError) as error:
         print(f"dou-scout: {error}", file=sys.stderr)
         raise SystemExit(1) from error

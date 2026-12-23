@@ -89,6 +89,14 @@ liveness:
 experience:
   dou_level: 5plus
 
+linkedin:
+  keywords: '("Senior QA Automation Engineer" OR "Lead QA Automation Engineer" OR SDET) AND (Playwright OR Cypress) AND (TypeScript OR Python) NOT hybrid NOT Junior NOT Intern NOT Trainee'
+  location: Ukraine
+  remote: true
+  last_seconds: 604800
+  pages: 1
+  delay_seconds: 1.5
+
 scoring:
   minimum: 4
   weights:

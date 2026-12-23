@@ -2,7 +2,15 @@ import json
 
 import httpx
 
-from dou_scout import Job, is_live_job, parse_feed, print_results, score_job, write_html_report
+from dou_scout import (
+    Job,
+    get_linkedin_jobs_url,
+    is_live_job,
+    parse_feed,
+    print_results,
+    score_job,
+    write_html_report,
+)
 
 
 def test_djinni_rss_parses_direct_job_and_marks_source():
@@ -86,6 +94,18 @@ def test_vacancy_output_identifies_source_in_text_and_json(capsys):
     assert json.loads(capsys.readouterr().out)[0]["source"] == "Djinni"
 
 
+def test_linkedin_jobs_url_loads_from_env(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("LINKEDIN_JOBS_URL=https://www.linkedin.com/jobs/\n", encoding="utf-8")
+    assert get_linkedin_jobs_url(env_file) == "https://www.linkedin.com/jobs/"
+
+
+def test_manual_linkedin_url_appears_in_terminal_output(capsys):
+    print_results([], json_output=False, companies_only=False, linkedin_url="https://www.linkedin.com/jobs/")
+
+    assert "LinkedIn Jobs (manual search): https://www.linkedin.com/jobs/" in capsys.readouterr().out
+
+
 def test_html_report_makes_every_vacancy_open_in_new_tab(tmp_path):
     jobs = [
         Job("DOU role", "DouCo", "Remote", "https://jobs.dou.ua/companies/dou/vacancies/1/", "", "", source="DOU"),
@@ -93,9 +113,10 @@ def test_html_report_makes_every_vacancy_open_in_new_tab(tmp_path):
     ]
     report = tmp_path / "jobs.html"
 
-    write_html_report(jobs, report)
+    write_html_report(jobs, report, linkedin_url="https://www.linkedin.com/jobs/")
 
     content = report.read_text(encoding="utf-8")
-    assert content.count('target="_blank"') == 2
+    assert content.count('target="_blank"') == 3
     assert 'href="https://jobs.dou.ua/companies/dou/vacancies/1/"' in content
     assert 'href="https://djinni.co/jobs/123-djinni-role/"' in content
+    assert 'href="https://www.linkedin.com/jobs/" target="_blank"' in content
